@@ -1,15 +1,16 @@
-"""Telegram bot that finds and downloads movie subtitles from OpenSubtitles.com."""
+"""Telegram bot that finds and downloads movie subtitles from SubDL.com."""
 
 from __future__ import annotations
 
 import asyncio
 import html
+import io
 import logging
 import os
 import re
 import sqlite3
 import sys
-import time
+import zipfile
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -50,13 +51,14 @@ CACHE_DIR = DATA_DIR / "cache"
 DB_PATH = DATA_DIR / "subtitles.db"
 MAX_CACHE_BYTES = 400 * 1024 * 1024  # the smallest Railway volume is 500 MB
 
-API_HOST = "https://api.opensubtitles.com"
+API_URL = "https://api.subdl.com/api/v1/subtitles"
+DOWNLOAD_URL = "https://dl.subdl.com/subtitle"
 USER_AGENT = "TelegramSubtitleBot v1.0"
 LANGUAGES = {"en": "🇬🇧 English", "ru": "🇷🇺 Russian", "uz": "🇺🇿 Uzbek"}
 MAX_RESULTS = 5
 MAX_QUERY_LENGTH = 100
 REMEMBERED_QUERIES = 20  # per user, so buttons on older messages keep working
-TOKEN_LIFETIME = 23 * 3600  # OpenSubtitles tokens last about 24 hours
+MAX_SUBTITLE_BYTES = 5 * 1024 * 1024
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -74,8 +76,6 @@ class Config:
     channel: str | int
     channel_link: str
     api_key: str
-    username: str
-    password: str
 
 
 def parse_channel(value: str) -> str | int:
@@ -98,9 +98,7 @@ def load_config() -> Config:
         "BOT_TOKEN",
         "REQUIRED_CHANNEL",
         "REQUIRED_CHANNEL_LINK",
-        "OPENSUBTITLES_API_KEY",
-        "OPENSUBTITLES_USERNAME",
-        "OPENSUBTITLES_PASSWORD",
+        "SUBDL_API_KEY",
     )
     values = {name: os.getenv(name, "").strip() for name in names}
     missing = [name for name, value in values.items() if not value]
@@ -114,9 +112,7 @@ def load_config() -> Config:
         bot_token=values["BOT_TOKEN"],
         channel=channel,
         channel_link=values["REQUIRED_CHANNEL_LINK"],
-        api_key=values["OPENSUBTITLES_API_KEY"],
-        username=values["OPENSUBTITLES_USERNAME"],
-        password=values["OPENSUBTITLES_PASSWORD"],
+        api_key=values["SUBDL_API_KEY"],
     )
 
 
@@ -127,7 +123,7 @@ def load_config() -> Config:
 
 @dataclass(frozen=True)
 class Subtitle:
-    file_id: int
+    file_id: str  # such as "3197651-3213944", from the SubDL download address
     title: str
     year: int | None
     language: str
@@ -153,8 +149,8 @@ class Cache:
         self.db = sqlite3.connect(db_path)
         self.db.row_factory = sqlite3.Row
         self.db.execute(
-            """CREATE TABLE IF NOT EXISTS subtitles (
-                   file_id   INTEGER PRIMARY KEY,
+            """CREATE TABLE IF NOT EXISTS subdl_subtitles (
+                   file_id   TEXT PRIMARY KEY,
                    title     TEXT NOT NULL,
                    year      INTEGER,
                    language  TEXT NOT NULL,
@@ -165,13 +161,13 @@ class Cache:
         )
         self.db.commit()
 
-    def path(self, file_id: int) -> Path:
+    def path(self, file_id: str) -> Path:
         return self.directory / f"{file_id}.srt"
 
     def remember(self, subtitles: list[Subtitle]) -> None:
         with self.db:
             self.db.executemany(
-                """INSERT INTO subtitles (file_id, title, year, language, release)
+                """INSERT INTO subdl_subtitles (file_id, title, year, language, release)
                    VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(file_id) DO UPDATE SET
                        title = excluded.title, year = excluded.year,
@@ -179,15 +175,15 @@ class Cache:
                 [(s.file_id, s.title, s.year, s.language, s.release) for s in subtitles],
             )
 
-    def get(self, file_id: int) -> Subtitle | None:
+    def get(self, file_id: str) -> Subtitle | None:
         row = self.db.execute(
-            "SELECT file_id, title, year, language, release FROM subtitles "
+            "SELECT file_id, title, year, language, release FROM subdl_subtitles "
             "WHERE file_id = ?",
             (file_id,),
         ).fetchone()
         return Subtitle(**dict(row)) if row else None
 
-    def read(self, file_id: int) -> bytes | None:
+    def read(self, file_id: str) -> bytes | None:
         try:
             content = self.path(file_id).read_bytes()
             os.utime(self.path(file_id))  # mark as recently used, see _trim
@@ -195,14 +191,14 @@ class Cache:
         except FileNotFoundError:
             return None
 
-    def store(self, file_id: int, content: bytes) -> None:
+    def store(self, file_id: str, content: bytes) -> None:
         # Write to a temporary file first so a crash never leaves half a subtitle.
         temporary = self.path(file_id).with_suffix(".tmp")
         temporary.write_bytes(content)
         temporary.replace(self.path(file_id))
         with self.db:
             self.db.execute(
-                "UPDATE subtitles SET cached_at = datetime('now') WHERE file_id = ?",
+                "UPDATE subdl_subtitles SET cached_at = datetime('now') WHERE file_id = ?",
                 (file_id,),
             )
         self._trim()
@@ -217,10 +213,10 @@ class Cache:
             path.unlink(missing_ok=True)
             total -= info.st_size
 
-    def count_sent(self, file_id: int) -> None:
+    def count_sent(self, file_id: str) -> None:
         with self.db:
             self.db.execute(
-                "UPDATE subtitles SET times_sent = times_sent + 1 WHERE file_id = ?",
+                "UPDATE subdl_subtitles SET times_sent = times_sent + 1 WHERE file_id = ?",
                 (file_id,),
             )
 
@@ -229,12 +225,12 @@ class Cache:
 
 
 # --------------------------------------------------------------------------
-# OpenSubtitles REST API
+# SubDL API
 # --------------------------------------------------------------------------
 
 
 class SubtitleError(Exception):
-    """An OpenSubtitles failure. `user_message` is safe to show in the chat."""
+    """A SubDL failure. `user_message` is safe to show in the chat."""
 
     def __init__(self, detail: str, user_message: str) -> None:
         super().__init__(detail)
@@ -242,6 +238,7 @@ class SubtitleError(Exception):
 
 
 TRY_LATER = "⚠️ The subtitle service isn't responding properly. Please try again later."
+BROKEN_FILE = "⚠️ That subtitle has no usable .srt file. Please choose another one."
 
 
 def split_year(query: str) -> tuple[str, int | None]:
@@ -252,46 +249,72 @@ def split_year(query: str) -> tuple[str, int | None]:
     return query, None
 
 
-class OpenSubtitles:
+def extract_srt(data: bytes) -> bytes | None:
+    """Return the .srt from a downloaded zip (or the data itself if it is one)."""
+    if zipfile.is_zipfile(io.BytesIO(data)):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                files = [
+                    info
+                    for info in archive.infolist()
+                    if info.filename.lower().endswith(".srt")
+                    and not info.filename.startswith("__MACOSX/")
+                    and info.file_size <= MAX_SUBTITLE_BYTES
+                ]
+                if not files:
+                    return None
+                # The largest file is the full subtitle, not a "forced" extra.
+                data = archive.read(max(files, key=lambda info: info.file_size))
+        except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError):
+            return None
+    # Every .srt has "-->" timestamps (UTF-16 files have NUL bytes in between).
+    return data if b"-->" in data.replace(b"\x00", b"") else None
+
+
+class SubDL:
     def __init__(self, config: Config) -> None:
-        self.config = config
-        self.base_url = API_HOST
-        self.token: str | None = None
-        self.token_time = 0.0
-        self.login_rejected = False
-        self.login_lock = asyncio.Lock()
-        timeout = httpx.Timeout(30)
-        self.api = httpx.AsyncClient(
-            headers={
-                "Api-Key": config.api_key,
-                "User-Agent": USER_AGENT,
-                "Accept": "application/json",
-            },
-            timeout=timeout,
+        self.api_key = config.api_key
+        self.client = httpx.AsyncClient(
+            headers={"User-Agent": USER_AGENT},
+            timeout=httpx.Timeout(30),
             follow_redirects=True,
-        )
-        # Separate client: the API key must not be sent to the file host.
-        self.files = httpx.AsyncClient(
-            headers={"User-Agent": USER_AGENT}, timeout=timeout, follow_redirects=True
+            event_hooks={"request": [self._protect_key]},
         )
 
     async def close(self) -> None:
-        await self.api.aclose()
-        await self.files.aclose()
+        await self.client.aclose()
 
-    async def _send(
-        self, client: httpx.AsyncClient, method: str, url: str, **kwargs: Any
-    ) -> httpx.Response:
+    @staticmethod
+    async def _protect_key(request: httpx.Request) -> None:
+        """Never send the API key to another site if SubDL redirects there."""
+        if request.url.scheme != "https" or not request.url.host.endswith(".subdl.com"):
+            request.headers.pop("x-api-key", None)
+
+    async def _get(self, url: str, **kwargs: Any) -> httpx.Response:
         """Send a request, retrying briefly on rate limits and server errors."""
         for attempt in range(3):
             last_try = attempt == 2
             try:
-                response = await client.request(method, url, **kwargs)
+                response = await self.client.get(url, **kwargs)
             except httpx.HTTPError as exc:
                 if last_try:
-                    raise SubtitleError(f"{method} failed: {exc!r}", TRY_LATER) from exc
+                    raise SubtitleError(
+                        f"No connection to SubDL: {type(exc).__name__}", TRY_LATER
+                    ) from None
                 await asyncio.sleep(1 + attempt)
                 continue
+            code = self._json(response).get("error")
+            if response.status_code == 429 and "limit_exceeded" in str(code):
+                raise SubtitleError(
+                    f"Daily download limit reached ({code})",
+                    "😔 Today's download limit has been reached. Please try again "
+                    "tomorrow, or pick a subtitle that was already downloaded.",
+                )
+            if response.status_code == 429 and code == "daily_limit":
+                raise SubtitleError(
+                    "Daily SubDL request limit reached",
+                    "😔 Today's search limit has been reached. Please try again tomorrow.",
+                )
             if last_try or not (
                 response.status_code == 429 or response.status_code >= 500
             ):
@@ -302,61 +325,22 @@ class OpenSubtitles:
         raise AssertionError("unreachable")
 
     @staticmethod
-    def _json(response: httpx.Response, action: str) -> dict[str, Any]:
-        if response.status_code == 429:
-            raise SubtitleError(
-                f"{action}: rate limited",
-                "⏳ Too many requests right now. Please try again in a minute.",
-            )
-        if not response.is_success:
-            raise SubtitleError(
-                f"{action}: HTTP {response.status_code}: {response.text[:300]}",
-                TRY_LATER,
-            )
+    def _json(response: httpx.Response) -> dict[str, Any]:
+        if "json" not in response.headers.get("Content-Type", ""):
+            return {}
         try:
             data = response.json()
-        except ValueError as exc:
-            raise SubtitleError(f"{action}: response is not JSON", TRY_LATER) from exc
-        if not isinstance(data, dict):
-            raise SubtitleError(f"{action}: unexpected JSON", TRY_LATER)
-        return data
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
 
-    async def _get_token(self, rejected: str | None = None) -> str:
-        """Return a login token, logging in if needed or if `rejected` is current."""
-        async with self.login_lock:
-            fresh = time.monotonic() - self.token_time < TOKEN_LIFETIME
-            if self.token and fresh and self.token != rejected:
-                return self.token
-            if self.login_rejected:
-                # Repeating a bad login can get the API key blocked.
-                raise SubtitleError(
-                    "Login was rejected earlier. Fix OPENSUBTITLES_USERNAME / "
-                    "OPENSUBTITLES_PASSWORD in .env and restart the bot.",
-                    TRY_LATER,
-                )
-            response = await self._send(
-                self.api,
-                "POST",
-                f"{API_HOST}/api/v1/login",
-                json={
-                    "username": self.config.username,
-                    "password": self.config.password,
-                },
-            )
-            if response.status_code in (400, 401):
-                self.login_rejected = True
-            data = self._json(response, "OpenSubtitles login")
-            token = data.get("token")
-            if not token:
-                raise SubtitleError("Login response has no token", TRY_LATER)
-            # VIP accounts are told to use a different host.
-            host = str(data.get("base_url") or "").rstrip("/")
-            if host:
-                self.base_url = host if "://" in host else f"https://{host}"
-            self.token = token
-            self.token_time = time.monotonic()
-            log.info("Logged in to OpenSubtitles (%s)", self.base_url)
-            return token
+    def _failure(self, action: str, response: httpx.Response) -> SubtitleError:
+        data = self._json(response)
+        reason = str(data.get("message") or data.get("error") or "no reason given")
+        detail = f"{action}: HTTP {response.status_code}: {reason[:300]}"
+        if response.status_code in (401, 403):
+            detail += ". Check SUBDL_API_KEY."
+        return SubtitleError(detail.replace(self.api_key, "***"), TRY_LATER)
 
     async def search(self, query: str, language: str) -> list[Subtitle]:
         title, year = split_year(query)
@@ -369,93 +353,61 @@ class OpenSubtitles:
     async def _search(
         self, title: str, year: int | None, language: str
     ) -> list[Subtitle]:
-        # Lowercase, alphabetical parameters avoid redirects from the API.
+        # SubDL rejects these characters. A space works: "Schitt s Creek".
+        name = " ".join(re.sub(r"[<>{}\[\]'\"`´’‘;\\/]", " ", title).split())
+        if not name:
+            return []
         params: dict[str, str | int] = {
-            "languages": language,
-            "query": title.lower(),
+            "api_key": self.api_key,
+            "film_name": name,
+            "languages": language.upper(),
             "type": "movie",
+            "subs_per_page": 30,
         }
         if year:
             params["year"] = year
-        response = await self._send(
-            self.api, "GET", f"{API_HOST}/api/v1/subtitles", params=params
-        )
-        data = self._json(response, "Search")
+        response = await self._get(API_URL, params=params)
+        data = self._json(response)
+        if not data.get("status"):
+            if "can't find" in str(data.get("error")).lower():
+                return []
+            raise self._failure("Search", response)
 
-        wanted = title.casefold()
-        ranked: list[tuple[tuple[bool, bool, int], Subtitle]] = []
-        seen: set[int] = set()
-        for item in data.get("data") or []:
-            attributes = item.get("attributes") or {}
-            feature = attributes.get("feature_details") or {}
-            files = attributes.get("files") or []
-            movie = str(feature.get("title") or feature.get("movie_name") or title)
-            for number, file in enumerate(files, start=1):
-                file_id = file.get("file_id")
-                if not file_id or file_id in seen:
-                    continue
-                seen.add(file_id)
-                release = attributes.get("release") or file.get("file_name") or ""
-                if len(files) > 1:
-                    release = f"CD{number} {release}"
-                subtitle = Subtitle(
-                    file_id=int(file_id),
+        # SubDL lists the subtitles of the first movie in "results".
+        movies = data.get("results") or [{}]
+        movie = str(movies[0].get("name") or title)
+        released = movies[0].get("year")
+        released = int(released) if str(released).isdigit() else None
+
+        found: dict[str, Subtitle] = {}
+        for item in data.get("subtitles") or []:
+            match = re.search(r"/subtitle/([\w-]{1,50})\.zip", str(item.get("url")), re.ASCII)
+            if not match:
+                continue
+            release = item.get("release_name") or item.get("name") or ""
+            found.setdefault(
+                match[1],
+                Subtitle(
+                    file_id=match[1],
                     title=movie,
-                    year=feature.get("year") or None,
-                    language=str(attributes.get("language") or language).lower(),
+                    year=released,
+                    language=language,
                     release=" ".join(str(release).split()),
-                )
-                # Exact titles first, then complete files, then most downloaded.
-                rank = (
-                    movie.casefold() != wanted,
-                    len(files) > 1,
-                    -int(attributes.get("download_count") or 0),
-                )
-                ranked.append((rank, subtitle))
-        ranked.sort(key=lambda pair: pair[0])
-        return [subtitle for _, subtitle in ranked[:MAX_RESULTS]]
+                ),
+            )
+        return list(found.values())[:MAX_RESULTS]
 
-    async def download(self, file_id: int) -> bytes:
+    async def download(self, file_id: str) -> bytes:
         """Download one subtitle. This uses up one of the daily downloads."""
-        token = await self._get_token()
-        response = await self._request_link(file_id, token)
-        if response.status_code == 401:
-            token = await self._get_token(rejected=token)
-            response = await self._request_link(file_id, token)
-        if response.status_code == 406:
-            raise SubtitleError(
-                f"Daily download limit reached: {response.text[:300]}",
-                "😔 Today's download limit has been reached. Please try again "
-                "tomorrow, or pick a subtitle that was already downloaded.",
-            )
-        data = self._json(response, "Download")
-        link = data.get("link")
-        if not link:
-            raise SubtitleError(f"No download link: {data.get('message')}", TRY_LATER)
-        log.info("OpenSubtitles downloads left today: %s", data.get("remaining"))
-
-        file_response = await self._send(self.files, "GET", link)
-        if not file_response.is_success:
-            raise SubtitleError(
-                f"Subtitle file: HTTP {file_response.status_code}", TRY_LATER
-            )
-        content = file_response.content
-        # Every .srt has "-->" timestamps (UTF-16 files have NUL bytes in between).
-        if b"-->" not in content.replace(b"\x00", b""):
-            raise SubtitleError(
-                f"File {file_id} is not a valid .srt",
-                "⚠️ That subtitle file is broken. Please choose another one.",
-            )
-        return content
-
-    async def _request_link(self, file_id: int, token: str) -> httpx.Response:
-        return await self._send(
-            self.api,
-            "POST",
-            f"{self.base_url}/api/v1/download",
-            json={"file_id": file_id, "sub_format": "srt"},
-            headers={"Authorization": f"Bearer {token}"},
+        response = await self._get(
+            f"{DOWNLOAD_URL}/{file_id}.zip", headers={"x-api-key": self.api_key}
         )
+        if not response.is_success:
+            raise self._failure("Download", response)
+        content = extract_srt(response.content)
+        if content is None:
+            raise SubtitleError(f"No usable .srt in {file_id}", BROKEN_FILE)
+        return content
 
 
 # --------------------------------------------------------------------------
@@ -467,10 +419,10 @@ class Services:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.cache = Cache(DB_PATH, CACHE_DIR)
-        self.api = OpenSubtitles(config)
+        self.api = SubDL(config)
         self._locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
-    async def get_subtitle(self, file_id: int) -> bytes:
+    async def get_subtitle(self, file_id: str) -> bytes:
         """Return a subtitle from the cache, downloading it only when needed."""
         # The lock makes simultaneous taps on one subtitle share a single download.
         lock = self._locks.setdefault(file_id, asyncio.Lock())
@@ -695,7 +647,7 @@ async def on_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 )
             ]
         )
-    lines += ["", "Tap one to download it:"]
+    lines += ["", "Tap one to download it. Wrong movie? Add the year, like Inception 2010."]
     await status.edit_text(
         "\n".join(lines),
         parse_mode=ParseMode.HTML,
@@ -710,7 +662,7 @@ async def on_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     cache = services(context).cache
-    file_id = int(query.data.split(":")[1])
+    file_id = query.data.split(":")[1]
     subtitle = cache.get(file_id)
     if not subtitle:
         await query.message.reply_text(
@@ -799,7 +751,7 @@ def build_application(config: Config) -> Application:
             on_language, pattern=rf"^lang:\d+:({'|'.join(LANGUAGES)})$"
         )
     )
-    app.add_handler(CallbackQueryHandler(on_download, pattern=r"^get:\d+$"))
+    app.add_handler(CallbackQueryHandler(on_download, pattern=r"^get:[\w-]+$"))
     app.add_error_handler(on_error)
     return app
 
